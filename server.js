@@ -10,6 +10,7 @@ import { OAuth2Client } from 'google-auth-library';
 import { Pool } from 'pg';
 import { google } from 'googleapis';
 import OpenAI from 'openai';
+import Anthropic from '@anthropic-ai/sdk';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
@@ -744,14 +745,21 @@ function actorNote(req) {
     : {};
 }
 
-if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET || !FRONTEND_URL || !DATABASE_URL || !CRON_SECRET || !process.env.OPENAI_API_KEY) {
+if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET || !FRONTEND_URL || !DATABASE_URL || !CRON_SECRET || !process.env.OPENAI_API_KEY || !process.env.ANTHROPIC_API_KEY) {
   console.error("Chyba: Chybí potřebné proměnné prostředí!");
   process.exit(1);
 }
-// OpenAI (ChatGPT API)
+// OpenAI zůstává jen pro embeddingy datasheetů (RAG v datasheets.js) – Claude API embeddingy nemá
 const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-const EMAIL_MODEL = process.env.EMAIL_MODEL || 'gpt-5-mini';   // pro odpovídání na emaily
-const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'gpt-5-nano'; // pro vše ostatní
+// Claude API pro všechny textové odpovědi a analýzy (klíč z ANTHROPIC_API_KEY)
+const anthropic = new Anthropic();
+const EMAIL_MODEL = process.env.EMAIL_MODEL || 'claude-sonnet-5-5'; // pro odpovídání na emaily
+const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'claude-haiku-5-5'; // pro vše ostatní (třídění, opravy JSON, krátké úlohy)
+// Hloubka přemýšlení: odpovědi na e-maily střední, ostatní nízká
+const EFFORT_BY_MODEL = { [EMAIL_MODEL]: process.env.EMAIL_EFFORT || 'medium' };
+const effortFor = (model) => EFFORT_BY_MODEL[model] || process.env.DEFAULT_EFFORT || 'low';
+// Server-side fallback při odmítnutí bezpečnostním filtrem umí jen Opus/Sonnet/Fable 5.x, ne Haiku
+const supportsFallbacks = (model) => /^claude-(opus|sonnet|fable)-5/.test(model);
 
 
 
@@ -1011,45 +1019,59 @@ app.get('/api/dashboard/recent-emails', async (req, res) => {
 });
 
 
-async function chatJson({ model, system, user, client = null, dashboardUserEmail = null }) {
-  const messages = [];
-  if (system) messages.push({ role: 'system', content: system });
-  messages.push({ role: 'user', content: user });
-
-  const resp = await openai.chat.completions.create({
+async function claudeCall({ model, system, user }) {
+  const params = {
     model,
-    messages,
-    response_format: { type: 'json_object' }
+    max_tokens: 16000,
+    output_config: { effort: effortFor(model) },
+    messages: [{ role: 'user', content: user }]
+  };
+  if (system) params.system = system;
+
+  const resp = supportsFallbacks(model)
+    ? await anthropic.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
+    : await anthropic.messages.create(params);
+
+  if (resp.stop_reason === 'refusal') {
+    throw new Error(`Claude odmítl odpovědět (${resp.stop_details?.category || 'bez kategorie'})`);
+  }
+  if (resp.stop_reason === 'max_tokens') {
+    console.warn(`[Claude] Odpověď modelu ${model} narazila na limit max_tokens.`);
+  }
+
+  const txt = resp.content
+    .filter(b => b.type === 'text')
+    .map(b => b.text)
+    .join('')
+    .trim();
+
+  const u = resp.usage || {};
+  const totalTokens = Number(u.input_tokens || 0) + Number(u.output_tokens || 0)
+    + Number(u.cache_creation_input_tokens || 0) + Number(u.cache_read_input_tokens || 0);
+
+  return { txt, totalTokens };
+}
+
+const JSON_ONLY_RULE = 'Výstup: vrať POUZE jeden validní JSON objekt, bez Markdownu, bez ``` a bez jakéhokoli textu před ním nebo za ním.';
+
+async function chatJson({ model, system, user, client = null, dashboardUserEmail = null }) {
+  const { txt, totalTokens } = await claudeCall({
+    model,
+    system: system ? `${system}\n\n${JSON_ONLY_RULE}` : JSON_ONLY_RULE,
+    user
   });
-
-  const txt = resp.choices?.[0]?.message?.content?.trim() || '{}';
-  const totalTokens = (resp?.usage?.total_tokens != null) ? Number(resp.usage.total_tokens) : 0;
-
 
   if (client && dashboardUserEmail) {
     await addTokens(client, dashboardUserEmail, totalTokens);
   }
 
-  return txt;
+  return txt || '{}';
 }
 
 
 
 async function chatText({ model, system, user, client = null, dashboardUserEmail = null }) {
-  const messages = [];
-  if (system) messages.push({ role: 'system', content: system });
-  messages.push({ role: 'user', content: user });
-
-  const resp = await openai.chat.completions.create({
-    model,
-    messages
-  });
-
-  const txt = resp.choices?.[0]?.message?.content?.trim() || '';
-
-  const totalTokens = (resp?.usage?.total_tokens != null)
-    ? Number(resp.usage.total_tokens)
-    : 0;
+  const { txt, totalTokens } = await claudeCall({ model, system, user });
 
   if (client && dashboardUserEmail) {
     await addTokens(client, dashboardUserEmail, totalTokens);
