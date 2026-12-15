@@ -4199,6 +4199,13 @@ async function tryConsumeAiAction(client, dashboardUserEmail, tokens = 0) {
 // Vrátí AI akci, když volání modelu selhalo (výpadek API, vypnutý model…).
 // Bez toho worker každých 5 minut znovu „spotřebuje“ akci za každý nezpracovaný
 // e-mail a během výpadku vyčerpá měsíční limit, aniž by cokoli udělal.
+// Vrací se JEN při chybě API (nic se neúčtuje). Když model odpověděl
+// (odmítnutí, nevalidní JSON), akce zůstává spotřebovaná – jinak by se takový
+// e-mail zpracovával každých 5 minut donekonečna bez stropu na útraty.
+function isUnbilledAiError(err) {
+  return err instanceof Anthropic.APIError;
+}
+
 async function refundAiAction(client, dashboardUserEmail) {
   try {
     await client.query(`
@@ -7354,7 +7361,7 @@ async function runImapWorker() {
               });
             } catch (aiErr) {
               console.error('[IMAP worker] AI požadavek selhal:', aiErr);
-              await refundAiAction(dbClient, acc.dashboard_user_email);
+              if (isUnbilledAiError(aiErr)) await refundAiAction(dbClient, acc.dashboard_user_email);
               continue;
             }
 
@@ -7373,7 +7380,6 @@ async function runImapWorker() {
                 analysis = JSON.parse(stripJsonFence(String(fixed)));
               } catch (fixErr) {
                 console.error('[IMAP worker] AI JSON parse selhal:', fixErr);
-                await refundAiAction(dbClient, acc.dashboard_user_email);
                 continue;
               }
             }
@@ -7907,7 +7913,7 @@ async function processGmailAccount(acc, dbClient) {
       });
     } catch (e) {
       console.error('         Generování návrhu odpovědi selhalo:', e?.message || e);
-      await refundAiAction(dbClient, acc.dashboard_user_email);
+      if (isUnbilledAiError(e)) await refundAiAction(dbClient, acc.dashboard_user_email);
       continue;
     }
 
@@ -7926,7 +7932,6 @@ async function processGmailAccount(acc, dbClient) {
         analysis = JSON.parse(stripJsonFence(String(fixed)));
       } catch (parseErr) {
         console.error('         AI odpověď nešla převést na JSON:', parseErr?.message || parseErr);
-        await refundAiAction(dbClient, acc.dashboard_user_email);
         continue;
       }
     }
