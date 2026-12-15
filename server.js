@@ -4196,6 +4196,21 @@ async function tryConsumeAiAction(client, dashboardUserEmail, tokens = 0) {
   };
 }
 
+// Vrátí AI akci, když volání modelu selhalo (výpadek API, vypnutý model…).
+// Bez toho worker každých 5 minut znovu „spotřebuje“ akci za každý nezpracovaný
+// e-mail a během výpadku vyčerpá měsíční limit, aniž by cokoli udělal.
+async function refundAiAction(client, dashboardUserEmail) {
+  try {
+    await client.query(`
+      UPDATE usage_counters
+         SET ai_actions_used = GREATEST(ai_actions_used - 1, 0)
+       WHERE dashboard_user_email = $1 AND period_start = $2
+    `, [dashboardUserEmail, currentPeriodStartDateUTC()]);
+  } catch (e) {
+    console.warn('[limit] Vrácení AI akce selhalo:', e?.message || e);
+  }
+}
+
 async function addTokens(client, dashboardUserEmail, tokens = 0) {
   const period = currentPeriodStartDateUTC();
   await ensureUsageRow(client, dashboardUserEmail);
@@ -7339,6 +7354,7 @@ async function runImapWorker() {
               });
             } catch (aiErr) {
               console.error('[IMAP worker] AI požadavek selhal:', aiErr);
+              await refundAiAction(dbClient, acc.dashboard_user_email);
               continue;
             }
 
@@ -7357,6 +7373,7 @@ async function runImapWorker() {
                 analysis = JSON.parse(stripJsonFence(String(fixed)));
               } catch (fixErr) {
                 console.error('[IMAP worker] AI JSON parse selhal:', fixErr);
+                await refundAiAction(dbClient, acc.dashboard_user_email);
                 continue;
               }
             }
@@ -7890,6 +7907,7 @@ async function processGmailAccount(acc, dbClient) {
       });
     } catch (e) {
       console.error('         Generování návrhu odpovědi selhalo:', e?.message || e);
+      await refundAiAction(dbClient, acc.dashboard_user_email);
       continue;
     }
 
@@ -7908,6 +7926,7 @@ async function processGmailAccount(acc, dbClient) {
         analysis = JSON.parse(stripJsonFence(String(fixed)));
       } catch (parseErr) {
         console.error('         AI odpověď nešla převést na JSON:', parseErr?.message || parseErr);
+        await refundAiAction(dbClient, acc.dashboard_user_email);
         continue;
       }
     }
